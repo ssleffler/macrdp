@@ -334,13 +334,23 @@ impl GfxState {
     /// The delay is counted in frames at the client's own pace: a client that
     /// shows 26 fps of a 60 fps stream keeps every allowed frame queued, so
     /// counting at 60 fps let it run 5-8 frames (200-300 ms) behind.
+    ///
+    /// A client that can't keep up at all (RDCMan decodes a frame in 20-30 ms
+    /// and shows 16-26 fps) gets no slack and may go below the configured
+    /// minimum: every frame waiting behind the one it is decoding is 40-60 ms
+    /// of lag on mouse and keyboard, and with 4-7 waiting that was 250-450 ms.
+    /// Two in flight keep it busy: one being decoded, one ready.
     pub fn allowed_in_flight(&self, configured: u32) -> u32 {
         const MAX_ADAPTIVE: u32 = 10;
+        const SLOW_CLIENT: f64 = 1.5; // acknowledges this many times slower than frames are sent
         if !self.rtt_min_ms.is_finite() {
             return configured;
         }
         let interval = self.frame_interval_ms.max(self.ack_interval_ms).max(1.0);
         let pipeline = (self.rtt_min_ms / interval).ceil() as u32;
+        if self.ack_interval_ms > self.frame_interval_ms * SLOW_CLIENT {
+            return pipeline.clamp(2, MAX_ADAPTIVE);
+        }
         configured.max((pipeline + 2).min(MAX_ADAPTIVE))
     }
 
@@ -1194,9 +1204,14 @@ mod flow_control_tests {
         let mut s = GfxState::new(1920, 1080, false);
         s.rtt_min_ms = 75.0;
         assert_eq!(s.allowed_in_flight(3), 7, "at the 60 fps send pace");
+        s.ack_interval_ms = 20.0; // a little behind 60 fps: not a slow client
+        assert_eq!(s.allowed_in_flight(3), 6);
         s.ack_interval_ms = 38.0; // client shows 26 fps
-        assert_eq!(s.allowed_in_flight(3), 4);
+        assert_eq!(s.allowed_in_flight(3), 2, "one decoding, one ready");
         s.rtt_min_ms = 18.0;
-        assert_eq!(s.allowed_in_flight(3), 3);
+        assert_eq!(s.allowed_in_flight(3), 2);
+        s.ack_interval_ms = 60.0; // 16 fps over a slow link: the link's delay still counts
+        s.rtt_min_ms = 200.0;
+        assert_eq!(s.allowed_in_flight(3), 4);
     }
 }

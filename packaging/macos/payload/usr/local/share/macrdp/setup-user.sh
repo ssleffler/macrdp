@@ -1,5 +1,6 @@
 #!/bin/bash
-# Sets up macrdp-server for one user: config, log folder, login agent.
+# Sets up macrdp-server for one user: config, log folder, login agents
+# (the server and its menu bar icon).
 # Run as root: setup-user.sh <username>
 # Keeps an existing config; a new config gets a random password until the
 # user chooses one (postinstall asks).
@@ -19,6 +20,8 @@ CONFIG="$CONFIG_DIR/config.toml"
 LOG_DIR="$USER_HOME/Library/Logs/macrdp"
 AGENT_DIR="$USER_HOME/Library/LaunchAgents"
 PLIST="$AGENT_DIR/$LABEL.plist"
+MENU_LABEL="com.macrdp.menubar"
+MENU_PLIST="$AGENT_DIR/$MENU_LABEL.plist"
 
 install -d -o "$USER_NAME" -g "$USER_GROUP" -m 755 "$USER_HOME/.config"
 install -d -o "$USER_NAME" -g "$USER_GROUP" -m 700 "$CONFIG_DIR" "$LOG_DIR"
@@ -70,8 +73,34 @@ cat > "$PLIST" <<EOF
 </dict>
 </plist>
 EOF
-chown "$USER_NAME:$USER_GROUP" "$PLIST"
-chmod 644 "$PLIST"
+# The menu bar icon is a separate agent, so it can restart a server that hangs
+cat > "$MENU_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$MENU_LABEL</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>$BIN</string>
+		<string>--menu-bar</string>
+	</array>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>
+EOF
+chown "$USER_NAME:$USER_GROUP" "$PLIST" "$MENU_PLIST"
+chmod 644 "$PLIST" "$MENU_PLIST"
 
 # Start it now if the user is logged in; otherwise it starts at their next login.
 # Never fatal: the agent is installed either way.
@@ -82,6 +111,9 @@ if launchctl print "gui/$USER_ID" >/dev/null 2>&1; then
         && ! launchctl kickstart -k "gui/$USER_ID/$LABEL" 2>/dev/null; then
         echo "macrdp: couldn't start it for $USER_NAME now; it starts at their next login" >&2
     fi
+    launchctl bootout "gui/$USER_ID/$MENU_LABEL" 2>/dev/null || true
+    launchctl bootstrap "gui/$USER_ID" "$MENU_PLIST" 2>/dev/null \
+        || launchctl kickstart -k "gui/$USER_ID/$MENU_LABEL" 2>/dev/null || true
 fi
 
 if [ -n "$NEW_PASSWORD" ]; then

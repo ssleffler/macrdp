@@ -11,7 +11,8 @@ for plist in /Users/*/Library/LaunchAgents/com.macrdp.server.plist; do
     [ -f "$plist" ] || continue
     owner=$(stat -f%Su "$plist")
     launchctl bootout "gui/$(id -u "$owner")/com.macrdp.server" 2>/dev/null || true
-    rm -f "$plist"
+    launchctl bootout "gui/$(id -u "$owner")/com.macrdp.menubar" 2>/dev/null || true
+    rm -f "$plist" "$(dirname "$plist")/com.macrdp.menubar.plist"
     echo "Removed login agent for $owner"
 done
 

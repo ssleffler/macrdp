@@ -1,7 +1,9 @@
 mod config;
+mod control;
 mod display;
 mod handler;
 mod perf_stats;
+mod shared_display;
 mod tls;
 
 use anyhow::{Context, Result};
@@ -9,7 +11,8 @@ use clap::Parser;
 use config::{Cli, ServerConfig};
 use display::MacDisplay;
 use handler::MacInputHandler;
-use ironrdp_server::{Credentials, RdpServer, TlsIdentityCtx, gfx::GfxState};
+use ironrdp_server::{Credentials, RdpServer, Sessions, TlsIdentityCtx, gfx::GfxState};
+use shared_display::SharedDisplay;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +26,13 @@ async fn main() -> Result<()> {
     // Started by ourselves to read the current Accessibility state (see below)
     if args.get(1).map(String::as_str) == Some(CHECK_ACCESSIBILITY_ARG) {
         std::process::exit(if macrdp_input::check_accessibility_permission() { 0 } else { 1 });
+    }
+
+    // Started by its own login agent: the menu bar icon (see menubar.m)
+    if args.get(1).map(String::as_str) == Some(MENU_BAR_ARG) {
+        let socket = control::socket_path().and_then(|p| std::ffi::CString::new(p.into_os_string().into_encoded_bytes()).ok());
+        // SAFETY: called on the main thread with a NUL-terminated path or null; never returns
+        unsafe { macrdp_menubar_run(socket.as_ref().map_or(std::ptr::null(), |s| s.as_ptr())) };
     }
 
     let cli = Cli::parse();
@@ -168,43 +178,6 @@ async fn main() -> Result<()> {
         "Display resolution configured"
     );
 
-    // Create shared GFX state
-    let gfx_state = Arc::new(Mutex::new(GfxState::new(width, height, mode_444)));
-
-    // Create input handler with coordinate mapper
-    let input_handler = MacInputHandler::new(coord_mapper.clone());
-
-    // Audio setup — shared sender slot, recreated per connection by AudioFactory
-    let shared_audio_tx = if config.audio.enabled {
-        Some(macrdp_audio::new_shared_audio_tx())
-    } else {
-        None
-    };
-
-    // Create audio factory
-    let sound_factory: Option<Box<dyn ironrdp_server::SoundServerFactory>> =
-        if let Some(ref shared_tx) = shared_audio_tx {
-            Some(Box::new(macrdp_audio::MacAudioFactory::new(
-                shared_tx.clone(),
-                config.audio.sample_rate,
-                config.audio.channels,
-            )))
-        } else {
-            None
-        };
-
-    // Clipboard factory
-    let cliprdr_factory: Option<Box<dyn ironrdp_server::CliprdrServerFactory>> =
-        if config.clipboard.enabled {
-            let temp_dir = dirs::cache_dir()
-                .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
-                .join("macrdp")
-                .join("clipboard");
-            Some(Box::new(macrdp_clipboard::MacClipboardFactory::new(temp_dir, config.clipboard.max_file_size_mb)))
-        } else {
-            None
-        };
-
     // fixed_resolution = true when user explicitly set resolution (not "auto")
     let fixed_resolution = (config.width > 0 && config.height > 0) || !res_auto;
 
@@ -219,27 +192,7 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Create display with shared GFX state
-    let show_cursor = config.show_cursor.unwrap_or(true);
-    let display = MacDisplay::new(width, height, fixed_resolution, config.frame_rate, quality, encoder_pref, mode_444, show_cursor, bitrate_override, Arc::clone(&gfx_state), coord_mapper, shared_audio_tx, perf_stats.clone())
-        .match_client_resolution(config.match_client_resolution.unwrap_or(true))
-        .max_frames_in_flight(config.max_frames_in_flight.unwrap_or(display::DEFAULT_MAX_FRAMES_IN_FLIGHT));
-
     let bind_addr: SocketAddr = format!("0.0.0.0:{}", config.port).parse()?;
-
-    // Build RDP server with Hybrid security (NLA/CredSSP)
-    // This enables Windows mstsc to prompt for credentials before connecting
-    let mut server = RdpServer::builder()
-        .with_addr(bind_addr)
-        .with_hybrid(tls_acceptor, tls_identity.pub_key)
-        .with_input_handler(input_handler)
-        .with_display_handler(display)
-        .with_sound_factory(sound_factory)
-        .with_cliprdr_factory(cliprdr_factory)
-        .build();
-
-    // Share GFX state with the server
-    server.set_gfx_state(gfx_state);
 
     // Set credentials — required for RDP authentication
     let (username, password) = match (&config.username, &config.password) {
@@ -267,22 +220,99 @@ async fn main() -> Result<()> {
             (user, random_pass)
         }
     };
-    server.set_credentials(Some(Credentials {
-        username: username.clone(),
-        password: password.clone(),
-        domain: None,
-    }));
+    let credentials = Credentials { username: username.clone(), password, domain: None };
     tracing::info!("Authentication configured for user: {}", username);
 
+    // Several clients can be connected at once, to the same desktop. Each is
+    // its own RdpServer (input handler, GFX state, capture, encoder, audio,
+    // clipboard), so a slow or stuck client can't hold up another. They share
+    // the display (shared_display.rs), the mouse mapping and the login.
+    let shared_display = SharedDisplay::new();
+    let sessions = Sessions::default();
+    control::serve(sessions.clone(), shared_display.clone(), (width, height));
+    let new_session = {
+        let (config, perf_stats) = (config.clone(), perf_stats.clone());
+        let pub_key = tls_identity.pub_key;
+        move |peer: SocketAddr| -> RdpServer {
+            let gfx_state = Arc::new(Mutex::new(GfxState::new(width, height, mode_444)));
+            let input_handler = MacInputHandler::new(coord_mapper.clone());
+
+            // Audio: this session's capture feeds this session's sound channel
+            let shared_audio_tx = config.audio.enabled.then(macrdp_audio::new_shared_audio_tx);
+            let sound_factory = shared_audio_tx.as_ref().map(|shared_tx| -> Box<dyn ironrdp_server::SoundServerFactory> {
+                Box::new(macrdp_audio::MacAudioFactory::new(
+                    shared_tx.clone(),
+                    config.audio.sample_rate,
+                    config.audio.channels,
+                ))
+            });
+            let cliprdr_factory = config.clipboard.enabled.then(|| -> Box<dyn ironrdp_server::CliprdrServerFactory> {
+                let temp_dir = dirs::cache_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+                    .join("macrdp")
+                    .join("clipboard");
+                Box::new(macrdp_clipboard::MacClipboardFactory::new(temp_dir, config.clipboard.max_file_size_mb))
+            });
+
+            let show_cursor = config.show_cursor.unwrap_or(true);
+            let display = MacDisplay::new(width, height, fixed_resolution, config.frame_rate, quality, encoder_pref, mode_444, show_cursor, bitrate_override, Arc::clone(&gfx_state), coord_mapper.clone(), shared_audio_tx, perf_stats.clone())
+                .match_client_resolution(config.match_client_resolution.unwrap_or(true))
+                .share_display(shared_display.join(peer))
+                .max_frames_in_flight(config.max_frames_in_flight.unwrap_or(display::DEFAULT_MAX_FRAMES_IN_FLIGHT));
+
+            // Hybrid security (NLA/CredSSP): Windows mstsc asks for the login before connecting
+            let mut server = RdpServer::builder()
+                .with_addr(bind_addr)
+                .with_hybrid(tls_acceptor.clone(), pub_key.clone())
+                .with_input_handler(input_handler)
+                .with_display_handler(display)
+                .with_sound_factory(sound_factory)
+                .with_cliprdr_factory(cliprdr_factory)
+                .build();
+            server.set_gfx_state(gfx_state);
+            server.set_credentials(Some(credentials.clone()));
+            server
+        }
+    };
+
+    let listener = tokio::net::TcpListener::bind(bind_addr).await.with_context(|| format!("can't listen on {bind_addr}"))?;
     tracing::info!(%bind_addr, "RDP server listening");
     tracing::info!("Connect using an RDP client (e.g., Windows mstsc or Microsoft Remote Desktop)");
 
-    // Run server; on Ctrl-C print perf summary if enabled
-    let result = tokio::select! {
-        res = server.run() => res.context("RDP server error"),
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("Received Ctrl-C — shutting down");
-            Ok(())
+    // Serve clients; on Ctrl-C print perf summary if enabled
+    let runtime = tokio::runtime::Handle::current();
+    let open_connections = Arc::new(());
+    let result: Result<()> = loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, peer) = match accepted {
+                    Ok(connection) => connection,
+                    Err(e) => {
+                        tracing::warn!("Couldn't accept a connection: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                // Counts connections still logging in too, so a flood of them can't exhaust the Mac
+                if Arc::strong_count(&open_connections) > MAX_CLIENTS {
+                    tracing::warn!(%peer, "Refusing connection: {MAX_CLIENTS} clients are connected already");
+                    continue;
+                }
+                let (new_session, sessions, runtime) = (new_session.clone(), sessions.clone(), runtime.clone());
+                let connection = Arc::clone(&open_connections);
+                // A thread per client: the session's future isn't Send, and it encodes video inline
+                let spawned = std::thread::Builder::new().name(format!("rdp {peer}")).spawn(move || {
+                    runtime.block_on(async move { new_session(peer).run_session(stream, peer, &sessions).await });
+                    drop(connection);
+                });
+                if let Err(e) = spawned {
+                    tracing::warn!(%peer, "Couldn't start a session thread: {e}");
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("Received Ctrl-C — shutting down");
+                break Ok(());
+            }
         }
     };
 
@@ -295,6 +325,14 @@ async fn main() -> Result<()> {
 
 /// Asks a fresh copy of this executable for the Accessibility state
 const CHECK_ACCESSIBILITY_ARG: &str = "--check-accessibility";
+const MENU_BAR_ARG: &str = "--menu-bar";
+
+/// Connections served at once (each captures and encodes the screen for itself)
+const MAX_CLIENTS: usize = 6;
+
+extern "C" {
+    fn macrdp_menubar_run(socket_path: *const std::ffi::c_char) -> !;
+}
 
 /// macOS only applies Accessibility to a process started after it was granted,
 /// so once the user allows it (e.g. from the prompt shown at install), restart

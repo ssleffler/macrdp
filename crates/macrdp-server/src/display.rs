@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::handler::MouseCoordMapper;
 use crate::perf_stats::SharedPerfStats;
+use crate::shared_display::{Membership, Size};
 
 /// Maximum tile size for bitmap updates
 const TILE_SIZE: u16 = 64;
@@ -149,8 +150,10 @@ pub struct MacDisplay {
     base_bitrate: u32,
     bitrate_override: Option<u32>,
     gfx_state: Arc<Mutex<GfxState>>,
-    /// Give each session its own display at the client's size (match_client_resolution)
+    /// Use a virtual display at the client's size (match_client_resolution)
     match_client: bool,
+    /// This client's place on the display all clients share (with match_client)
+    shared: Option<Membership>,
     max_frames_in_flight: u32,
     /// Mouse mapper's logical size for the Mac's own display, used when no
     /// virtual display is active
@@ -188,6 +191,7 @@ impl MacDisplay {
             width, height,
             max_width: max_w, max_height: max_h,
             match_client: false,
+            shared: None,
             max_frames_in_flight: DEFAULT_MAX_FRAMES_IN_FLIGHT,
             native_logical,
             coord_mapper,
@@ -209,31 +213,50 @@ impl MacDisplay {
     pub fn match_client_resolution(mut self, enabled: bool) -> Self {
         self.match_client = enabled && !self.fixed_resolution;
         if self.match_client {
-            tracing::info!("Each session gets a virtual display at the client's resolution");
+            tracing::debug!("Clients share a virtual display at the first client's resolution");
         }
         self
     }
 
-    /// Creates this session's virtual display at the current size and points
-    /// capture and mouse mapping at it. Falls back to the Mac's own display.
-    async fn prepare_display(&mut self, capture_config: &mut CaptureConfig) -> Option<VirtualDisplay> {
-        if !self.match_client {
-            return None;
+    /// With match_client_resolution: this client's place on the one display
+    /// that all connected clients share.
+    pub fn share_display(mut self, membership: Membership) -> Self {
+        if self.match_client {
+            self.shared = Some(membership);
         }
-        let (w, h) = (self.width as u32, self.height as u32);
-        match tokio::task::spawn_blocking(move || VirtualDisplay::new(w, h)).await {
-            Ok(Ok(vd)) => {
+        self
+    }
+
+    /// Makes `size` this session's desktop size.
+    fn apply_size(&mut self, (w, h): Size) {
+        if (w, h) == (self.width, self.height) {
+            return;
+        }
+        tracing::info!(old_w = self.width, old_h = self.height, new_w = w, new_h = h, "Session desktop size");
+        self.width = w;
+        self.height = h;
+        // A configured bitrate_mbps stays in force at the client's size too
+        self.base_bitrate = self.bitrate_override.unwrap_or_else(|| macrdp_encode::screen_bitrate(
+            w as u32, h as u32, self.frame_rate as f32, self.quality,
+        ));
+        self.coord_mapper.update_rdp_size(w, h);
+    }
+
+    /// Joins the display the clients share (created at this client's size if
+    /// it is the first) and points capture and mouse mapping at it. Falls back
+    /// to the Mac's own display.
+    async fn prepare_display(&mut self, capture_config: &mut CaptureConfig) -> Option<Arc<VirtualDisplay>> {
+        // A client whose size matched the server's default never asked for one
+        let size = self.shared.as_ref()?.request_default((self.width, self.height));
+        self.apply_size(size);
+        match self.shared.as_ref()?.display(size).await {
+            Ok(vd) => {
                 capture_config.display_id = Some(vd.display_id());
                 self.coord_mapper.set_logical_size(self.width, self.height);
                 Some(vd)
             }
-            Ok(Err(e)) => {
-                tracing::warn!("Couldn't create a client-sized display, scaling the Mac's display instead: {e}");
-                self.use_native_display();
-                None
-            }
             Err(e) => {
-                tracing::warn!("Virtual display task failed: {e}");
+                tracing::warn!("Couldn't create a client-sized display, scaling the Mac's display instead: {e:#}");
                 self.use_native_display();
                 None
             }
@@ -256,6 +279,10 @@ impl MacDisplay {
 #[async_trait::async_trait]
 impl RdpServerDisplay for MacDisplay {
     async fn size(&mut self) -> DesktopSize {
+        // Other clients are connected: this one gets the size they already have
+        if let Some(size) = self.shared.as_ref().and_then(Membership::session_size) {
+            self.apply_size(size);
+        }
         DesktopSize { width: self.width, height: self.height }
     }
 
@@ -269,20 +296,13 @@ impl RdpServerDisplay for MacDisplay {
         } else {
             (width.min(self.max_width), height.min(self.max_height))
         };
-        if w > 0 && h > 0 && (w != self.width || h != self.height) {
-            tracing::info!(
-                old_w = self.width, old_h = self.height,
-                new_w = w, new_h = h,
-                "Adopting client-requested resolution"
-            );
-            self.width = w;
-            self.height = h;
-            // A configured bitrate_mbps stays in force at the client's size too
-            self.base_bitrate = self.bitrate_override.unwrap_or_else(|| macrdp_encode::screen_bitrate(
-                w as u32, h as u32, self.frame_rate as f32, self.quality,
-            ));
-            self.coord_mapper.update_rdp_size(w, h);
+        if w == 0 || h == 0 {
+            return;
         }
+        // On the shared display the first client's request decides; this one
+        // is remembered for when that client leaves
+        let size = self.shared.as_ref().map_or((w, h), |shared| shared.request((w, h)));
+        self.apply_size(size);
     }
 
     async fn updates(&mut self) -> Result<Box<dyn RdpServerDisplayUpdates>> {
@@ -299,9 +319,15 @@ impl RdpServerDisplay for MacDisplay {
             show_cursor: self.show_cursor,
             display_id: None,
         };
-        self.gfx_state.lock().unwrap().frame_interval_ms = 1000.0 / self.frame_rate.max(1) as f64;
+        {
+            // Also after a resize mid-session: frames sent at the old size are done with
+            let mut gfx_state = self.gfx_state.lock().unwrap();
+            gfx_state.frame_interval_ms = 1000.0 / self.frame_rate.max(1) as f64;
+            gfx_state.reset_flow_control();
+        }
 
-        // Give this session a display at the client's size (dropped with the session)
+        // Subscribed before joining, so no size change can slip in between
+        let size_changes = self.shared.as_ref().map(Membership::size_changes);
         let virtual_display = self.prepare_display(&mut capture_config).await;
         capture_config.width = self.width as u32;
         capture_config.height = self.height as u32;
@@ -360,6 +386,7 @@ impl RdpServerDisplay for MacDisplay {
             last_fallback_frame: None,
             last_capture_event: Instant::now(),
             last_capture_restart: Instant::now(),
+            size_changes,
             _virtual_display: virtual_display,
         }))
     }
@@ -411,9 +438,11 @@ struct MacDisplayUpdates {
     /// Last time ScreenCaptureKit delivered anything (frame, idle or paused)
     last_capture_event: Instant,
     last_capture_restart: Instant,
-    /// This session's client-sized display; removed when the session ends.
+    /// Tells when the shared display's size changes (the client that set it left)
+    size_changes: Option<tokio::sync::watch::Receiver<Option<Size>>>,
+    /// The display the clients share; removed when the last session ends.
     /// Declared last so it outlives the capturer that's recording it.
-    _virtual_display: Option<VirtualDisplay>,
+    _virtual_display: Option<Arc<VirtualDisplay>>,
 }
 
 #[async_trait::async_trait]
@@ -422,6 +451,10 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
         // Never returns Ok(None): to ironrdp that means the display is gone.
         // Internally, Ok(None) from next_frame_update means "nothing to send yet".
         loop {
+            if let Some(size) = self.changed_session_size() {
+                tracing::info!(width = size.width, height = size.height, "Shared display resized — resizing this session");
+                return Ok(Some(DisplayUpdate::Resize(size)));
+            }
             if self.cursor_sync {
                 if let Some(pointer) = self.changed_cursor() {
                     return Ok(Some(DisplayUpdate::RGBAPointer(pointer)));
@@ -435,6 +468,18 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
 }
 
 impl MacDisplayUpdates {
+    /// The shared display's new size, if it no longer is the one this session
+    /// captures: the session must switch to it (see shared_display.rs).
+    fn changed_session_size(&mut self) -> Option<DesktopSize> {
+        let changes = self.size_changes.as_mut()?;
+        if !changes.has_changed().unwrap_or(false) {
+            return None;
+        }
+        let (width, height) = (*changes.borrow_and_update())?;
+        ((width as u32, height as u32) != (self.capture_config.width, self.capture_config.height))
+            .then_some(DesktopSize { width, height })
+    }
+
     /// The Mac's cursor as an RDP pointer, if its shape changed since the last call.
     fn changed_cursor(&mut self) -> Option<RGBAPointer> {
         let seed = cursor::cursor_seed();

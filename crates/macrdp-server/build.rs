@@ -51,6 +51,11 @@ fn swift_lib_candidates() -> Vec<PathBuf> {
 }
 
 fn main() {
+    // The menu bar icon (--menu-bar)
+    println!("cargo:rerun-if-changed=src/menubar.m");
+    cc::Build::new().file("src/menubar.m").flag("-fobjc-arc").compile("macrdp_menubar");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+
     // Find and link Swift Concurrency runtime
     let target_lib = "libswift_Concurrency.dylib";
 

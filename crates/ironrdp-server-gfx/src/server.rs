@@ -231,6 +231,7 @@ pub struct RdpServer {
     local_addr: Option<SocketAddr>,
     gfx_state: Arc<std::sync::Mutex<GfxState>>,
     gfx_enabled: bool,
+    sessions: Sessions,
 }
 
 #[derive(Debug)]
@@ -289,6 +290,7 @@ impl RdpServer {
             local_addr: None,
             gfx_state: Arc::new(std::sync::Mutex::new(GfxState::new(0, 0, false))),
             gfx_enabled: true,
+            sessions: Sessions::default(),
         }
     }
 
@@ -305,6 +307,11 @@ impl RdpServer {
     /// Enable or disable GFX H.264 channel
     pub fn set_gfx_enabled(&mut self, enabled: bool) {
         self.gfx_enabled = enabled;
+    }
+
+    /// The connected clients (shared handle: stays valid while the server runs)
+    pub fn sessions(&self) -> Sessions {
+        self.sessions.clone()
     }
 
     pub fn builder() -> builder::RdpServerBuilder<builder::WantsAddr> {
@@ -383,8 +390,11 @@ impl RdpServer {
 
         self.attach_channels(&mut acceptor);
 
-        let res = ironrdp_acceptor::accept_begin(framed, &mut acceptor)
+        // Each handshake step is bounded: a connection that sends nothing (a port
+        // scan, a client that died mid-handshake) must not hold up the next client.
+        let res = tokio::time::timeout(HANDSHAKE_TIMEOUT, ironrdp_acceptor::accept_begin(framed, &mut acceptor))
             .await
+            .context("handshake timed out")?
             .context("accept_begin failed")?;
 
         match res {
@@ -394,10 +404,14 @@ impl RdpServer {
                     RdpServerSecurity::Hybrid((acceptor, _)) => acceptor,
                     RdpServerSecurity::None => unreachable!(),
                 };
-                let accept = match tls_acceptor.accept(stream).await {
-                    Ok(accept) => accept,
-                    Err(e) => {
+                let accept = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls_acceptor.accept(stream)).await {
+                    Ok(Ok(accept)) => accept,
+                    Ok(Err(e)) => {
                         warn!("Failed to TLS accept: {}", e);
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        warn!("TLS handshake timed out");
                         return Ok(());
                     }
                 };
@@ -410,15 +424,18 @@ impl RdpServer {
                     // doesn't seem to matter yet
                     let client_name = framed.get_inner().0.get_ref().0.peer_addr()?.to_string();
 
-                    ironrdp_acceptor::accept_credssp(
+                    let mut network_client = ironrdp_tokio::reqwest::ReqwestNetworkClient::new();
+                    let credssp = ironrdp_acceptor::accept_credssp(
                         &mut framed,
                         &mut acceptor,
-                        &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                        &mut network_client,
                         client_name.into(),
                         pub_key.clone(),
                         None,
-                    )
-                    .await?;
+                    );
+                    tokio::time::timeout(HANDSHAKE_TIMEOUT, credssp)
+                        .await
+                        .context("login (CredSSP) timed out")??;
                 }
 
                 let framed = self.accept_finalize(framed, acceptor).await?;
@@ -466,24 +483,42 @@ impl RdpServer {
                     }
                 },
                 Ok((stream, peer)) = listener.accept() => {
-                    debug!(?peer, "Received connection");
                     drop(ev_receiver);
-                    if let Err(error) = self.run_connection(stream).await {
-                        let err_str = format!("{error:#}");
-                        if err_str.contains("reset by peer") || err_str.contains("Broken pipe") {
-                            warn!("Client disconnected: {err_str}");
-                        } else {
-                            error!(?error, "Connection error");
-                        }
-                    }
-                    info!("Ready for next connection");
-                    self.static_channels = StaticChannelSet::new();
+                    let sessions = self.sessions.clone();
+                    self.run_session(stream, peer, &sessions).await;
                 }
                 else => break,
             }
         }
 
         Ok(())
+    }
+
+    /// Serves one client until it leaves or is disconnected through
+    /// `sessions`, where it is listed meanwhile. To serve several clients at
+    /// once, give each its own `RdpServer` and call this instead of `run`.
+    pub async fn run_session(&mut self, stream: TcpStream, peer: SocketAddr, sessions: &Sessions) {
+        info!(%peer, "Client connecting");
+        enable_keepalive(&stream);
+        let (registered, stop) = sessions.add(peer);
+        let result = tokio::select! {
+            result = self.run_connection(stream) => result,
+            () = stop.notified() => {
+                warn!(%peer, "Client disconnected on request");
+                Ok(())
+            }
+        };
+        drop(registered);
+        if let Err(error) = result {
+            let err_str = format!("{error:#}");
+            if err_str.contains("reset by peer") || err_str.contains("Broken pipe") || err_str.contains("timed out") {
+                warn!(%peer, "Client disconnected: {err_str}");
+            } else {
+                error!(%peer, ?error, "Connection error");
+            }
+        }
+        info!(%peer, "Client session ended");
+        self.static_channels = StaticChannelSet::new();
     }
 
     pub fn get_svc_processor<T: SvcProcessor + 'static>(&mut self) -> Option<&mut T> {
@@ -1215,6 +1250,110 @@ fn encode_cliprdr_pdu(pdu: ClipboardPdu<'static>) -> SvcMessage {
     SvcMessage::from(pdu).with_flags(ChannelFlags::SHOW_PROTOCOL)
 }
 
+/// How long one write to the client may make no progress. A client that
+/// vanished without closing (VPN drop, sleep) or froze leaves the socket's send
+/// buffer full; the write then waited forever, and with it the whole session,
+/// so nobody else could connect until the server was restarted.
+const WRITE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(20);
+
+/// How long a connecting client may take over each step before the session starts
+const HANDSHAKE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(30);
+
+async fn write_or_time_out<W: FramedWrite>(writer: &mut W, buf: &[u8], limit: core::time::Duration) -> std::io::Result<()> {
+    match tokio::time::timeout(limit, writer.write_all(buf)).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "client stopped receiving (write timed out)",
+        )),
+    }
+}
+
+/// Lets the OS notice a client that vanished while nothing was being sent:
+/// probe after 20 s of silence, every 5 s, and drop the connection after 4
+/// unanswered probes.
+#[cfg(target_vendor = "apple")]
+fn enable_keepalive(stream: &TcpStream) {
+    use std::os::fd::AsRawFd as _;
+    let fd = stream.as_raw_fd();
+    for (level, option, value) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPALIVE, 20),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4),
+    ] {
+        let value: libc::c_int = value;
+        // SAFETY: fd is the open socket of `stream`; the option value is a c_int
+        let rc = unsafe {
+            libc::setsockopt(fd, level, option, (&raw const value).cast(), size_of::<libc::c_int>() as libc::socklen_t)
+        };
+        if rc != 0 {
+            warn!(option, "Couldn't set a keepalive option: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn enable_keepalive(_stream: &TcpStream) {}
+
+/// A connected client, as listed by [`Sessions`].
+#[derive(Clone, Debug)]
+pub struct SessionInfo {
+    pub id: u64,
+    pub peer: SocketAddr,
+    pub since: std::time::SystemTime,
+}
+
+/// The clients the server is serving, and a way to end one of them from
+/// outside its connection (a control channel, a menu).
+#[derive(Clone, Default)]
+pub struct Sessions(Arc<std::sync::Mutex<SessionList>>);
+
+#[derive(Default)]
+struct SessionList {
+    next_id: u64,
+    open: Vec<(SessionInfo, Arc<tokio::sync::Notify>)>,
+}
+
+impl Sessions {
+    pub fn list(&self) -> Vec<SessionInfo> {
+        self.0.lock().unwrap().open.iter().map(|(info, _)| info.clone()).collect()
+    }
+
+    /// Ends that session. False if there is no session with this id (any more).
+    pub fn disconnect(&self, id: u64) -> bool {
+        let list = self.0.lock().unwrap();
+        let found = list.open.iter().find(|(info, _)| info.id == id);
+        if let Some((_, stop)) = found {
+            stop.notify_one();
+        }
+        found.is_some()
+    }
+
+    fn add(&self, peer: SocketAddr) -> (Registered, Arc<tokio::sync::Notify>) {
+        let mut list = self.0.lock().unwrap();
+        list.next_id += 1;
+        let info = SessionInfo { id: list.next_id, peer, since: std::time::SystemTime::now() };
+        let stop = Arc::new(tokio::sync::Notify::new());
+        list.open.push((info, Arc::clone(&stop)));
+        (Registered { sessions: self.clone(), id: list.next_id }, stop)
+    }
+}
+
+/// A session's entry in [`Sessions`]; taken off the list when dropped, so
+/// also if the session's task panics.
+struct Registered {
+    sessions: Sessions,
+    id: u64,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.sessions.0.lock().unwrap().open.retain(|(info, _)| info.id != id);
+    }
+}
+
 struct SharedWriter<'w, W: FramedWrite> {
     writer: Rc<Mutex<&'w mut W>>,
 }
@@ -1239,9 +1378,7 @@ where
     fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> Self::WriteAllFut<'a> {
         Box::pin(async {
             let mut writer = self.writer.lock().await;
-
-            writer.write_all(buf).await?;
-            Ok(())
+            write_or_time_out(&mut **writer, buf, WRITE_TIMEOUT).await
         })
     }
 }
@@ -1251,5 +1388,60 @@ impl<'a, W: FramedWrite> SharedWriter<'a, W> {
         Self {
             writer: Rc::new(Mutex::new(writer)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client that never takes the data
+    struct StuckWriter;
+    impl FramedWrite for StuckWriter {
+        type WriteAllFut<'write> = core::future::Pending<std::io::Result<()>>;
+        fn write_all<'a>(&'a mut self, _buf: &'a [u8]) -> Self::WriteAllFut<'a> {
+            core::future::pending()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_to_a_stuck_client_times_out() {
+        let err = write_or_time_out(&mut StuckWriter, b"frame", WRITE_TIMEOUT).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(format!("{err}").contains("timed out"), "run() files this under client disconnects");
+    }
+
+    #[tokio::test]
+    async fn sessions_are_listed_and_can_be_ended() {
+        let sessions = Sessions::default();
+        let (first, stop) = sessions.add("10.0.0.1:50000".parse().unwrap());
+        let (second, _) = sessions.add("10.0.0.2:50000".parse().unwrap());
+        assert_eq!(sessions.list().iter().map(|s| s.id).collect::<Vec<_>>(), [first.id, second.id]);
+
+        assert!(sessions.disconnect(first.id));
+        stop.notified().await; // the connection's select! arm wakes
+        let first_id = first.id;
+        drop(first);
+        assert!(!sessions.disconnect(first_id), "gone");
+        assert_eq!(sessions.list().len(), 1);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[tokio::test]
+    async fn keepalive_is_switched_on() {
+        use std::os::fd::AsRawFd as _;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        enable_keepalive(&stream);
+        let get = |level, option| {
+            let (mut value, mut len): (libc::c_int, libc::socklen_t) = (0, size_of::<libc::c_int>() as libc::socklen_t);
+            // SAFETY: valid socket, value and len point to a c_int and its size
+            assert_eq!(unsafe { libc::getsockopt(stream.as_raw_fd(), level, option, (&raw mut value).cast(), &mut len) }, 0);
+            value
+        };
+        assert_ne!(get(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+        assert_eq!(get(libc::IPPROTO_TCP, libc::TCP_KEEPALIVE), 20);
+        assert_eq!(get(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), 4);
     }
 }

@@ -48,6 +48,13 @@ INSTALL
    password until the screen locks. Skip it with "Not Now"; it is offered
    again at the next install.
 
+   A display icon for macrdp appears in the menu bar: it lists the connected
+   clients (click one to disconnect it), restarts macrdp and opens the log.
+
+   Up to 6 clients can be connected at once, with the same login. They see and
+   control the same desktop. The desktop has the size the first client asked
+   for; when that client leaves, it changes to the next client's size.
+
 6. Check it worked:
      grep -E "Screen Recording|Accessibility" ~/Library/Logs/macrdp/macrdp.log | tail -2
    Both lines should say [OK].
